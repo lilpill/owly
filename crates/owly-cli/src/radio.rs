@@ -28,7 +28,7 @@ pub fn exit_code(e: &zbus::Error) -> (u8, String) {
 
 /// Takes the radio and holds it until Ctrl-C, SIGTERM, the duration or
 /// the link's end.
-pub async fn up(bus: Option<&str>, duration: u32) -> Result<ExitCode, String> {
+pub async fn up(bus: Option<&str>, duration: u32, json: bool) -> Result<ExitCode, String> {
     // Cached, for the stream of peer changes.
     let conn = api::connect(bus).await.map_err(|e| unreachable(&e))?;
     let radio = RadioProxy::new(&conn).await.map_err(|e| unreachable(&e))?;
@@ -47,6 +47,12 @@ pub async fn up(bus: Option<&str>, duration: u32) -> Result<ExitCode, String> {
         }
     };
     if let Some(l) = LinkInfo::from_dict(&link) {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"event": "ready", "interface": l.interface})
+            );
+        }
         eprintln!(
             "{} is up: {}%{} ({}). Ctrl-C takes it down.",
             l.interface, l.address, l.interface, l.mac
@@ -62,10 +68,16 @@ pub async fn up(bus: Option<&str>, duration: u32) -> Result<ExitCode, String> {
     }
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut peers = radio.receive_peers_changed().await;
+    let mut stdin = json.then(crate::input_lines);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             _ = term.recv() => break,
+            line = async { stdin.as_mut().unwrap().recv().await }, if json => {
+                if !matches!(line, Some(Ok(_))) {
+                    break;
+                }
+            },
             Some(change) = peers.next() => {
                 if let Ok(now) = change.get().await {
                     let lines: Vec<_> = now.iter().filter_map(api::peer_line).collect();

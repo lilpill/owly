@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Owly's click-to-send and timed receiving controls for GNOME."""
+
+import json
+import os
+import sys
+from collections import deque
+from pathlib import Path
+from uuid import uuid4
+
+import gi
+
+gi.require_version("AppIndicator3", "0.1")
+gi.require_version("Gtk", "3.0")
+from gi.repository import AppIndicator3, Gio, GLib, Gtk, Pango
+
+
+APP_ID = "io.github.t4t5.Owly.Tray"
+ICON = "mail-send-receive-symbolic"
+RECEIVE_SECONDS = 10 * 60
+
+
+def display_text(text, limit=120):
+    """Keep control and direction characters from peer names out of the UI."""
+    text = " ".join("".join(c for c in str(text) if c.isprintable()).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+class Worker:
+    """An Owly command with JSON stdout and an independently drained stderr."""
+
+    def __init__(self, argv, event, done, input_pipe=False):
+        flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+        if input_pipe:
+            flags |= Gio.SubprocessFlags.STDIN_PIPE
+        self.process = Gio.Subprocess.new(argv, flags)
+        self.event = event
+        self.done = done
+        self.stderr = deque(maxlen=8)
+        self.exit_code = None
+        self.closed_streams = 0
+        self.input = self.process.get_stdin_pipe()
+        for pipe, stdout in ((self.process.get_stdout_pipe(), True),
+                             (self.process.get_stderr_pipe(), False)):
+            stream = Gio.DataInputStream.new(pipe)
+            stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._read, stdout)
+        self.process.wait_async(None, self._exited)
+
+    def _read(self, stream, result, stdout):
+        try:
+            line, _ = stream.read_line_finish_utf8(result)
+        except GLib.Error as error:
+            self.stderr.append(error.message)
+            line = None
+        if line is None:
+            self.closed_streams += 1
+            self._finished()
+            return
+        try:
+            if stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    self.stderr.append("Expected JSON from Owly. Rebuild the tray app’s companion binary.")
+                else:
+                    if isinstance(event, dict):
+                        self.event(self, event)
+            elif line.strip():
+                self.stderr.append(line)
+        finally:
+            stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._read, stdout)
+
+    def _exited(self, child, result):
+        child.wait_finish(result)
+        self.exit_code = child.get_exit_status() if child.get_if_exited() else -1
+        self._finished()
+
+    def _finished(self):
+        if self.exit_code is not None and self.closed_streams == 2:
+            lines = list(self.stderr)
+            message = next((s.removeprefix("owly: ") for s in reversed(lines)
+                            if s.startswith("owly: ")), lines[-1] if lines else "")
+            self.done(self, self.exit_code, message)
+
+    def decide(self, request_id, accept):
+        line = json.dumps({"id": request_id, "accept": accept}) + "\n"
+        self.input.write_all(line.encode(), None)
+
+    def close_input(self):
+        if self.input and not self.input.is_closed():
+            try:
+                self.input.close(None)
+            except GLib.Error:
+                pass
+
+    def cancel(self):
+        if self.exit_code is None:
+            self.process.force_exit()
+
+
+class Tray(Gtk.Application):
+    __gtype_name__ = "OwlyTray"
+
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        sibling = Path(__file__).resolve().with_name("owly")
+        self.binary = os.environ.get("OWLY_TRAY_OWLY", str(sibling) if sibling.is_file() else "owly")
+        self.downloads = Path(GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+                              or Path.home() / "Downloads")
+        self.radio = self.receiver = self.scanner = self.sender = None
+        self.file_picker = self.device_picker = None
+        self.interface = None
+        self.closing_radio = self.closing = False
+        self.receiving_enabled = False
+        self.receive_timer = 0
+        self.request_prefix = ""
+        self.pending = {}
+        self.incoming = set()
+        self.files = []
+        self.devices = {}
+        self.scan_pending = False
+        self.send_status = ""
+        self.send_result = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.hold()
+        Gtk.Window.set_default_icon_name(ICON)
+        self.indicator = AppIndicator3.Indicator.new(
+            "owly-tray", ICON, AppIndicator3.IndicatorCategory.APPLICATION_STATUS)
+        self.indicator.set_title("Owly AirDrop")
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.menu = Gtk.Menu()
+        self.status_item = self._item("AirDrop is off")
+        self.status_item.set_sensitive(False)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.send_item = self._item("Send Files…", self.choose_files)
+        self.receive_item = self._item("Receive for 10 Minutes", self.toggle_receive)
+        self.requests_item = self._item("Incoming Requests")
+        self.requests_item.set_submenu(Gtk.Menu())
+        self.cancel_item = self._item("Cancel Send", self.cancel_send)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self._item("Open Downloads", self.open_downloads)
+        self._item("Quit Owly", self.close)
+        self.menu.show_all()
+        self.indicator.set_menu(self.menu)
+        for name, argument, callback in (
+            ("accept", "(st)", lambda value: self.notification_answer(value, True)),
+            ("decline", "(st)", lambda value: self.notification_answer(value, False)),
+            ("downloads", None, lambda _: self.open_downloads()),
+        ):
+            action = Gio.SimpleAction.new(name, GLib.VariantType.new(argument) if argument else None)
+            action.connect("activate", lambda _, value, callback=callback: callback(value))
+            self.add_action(action)
+        self.refresh()
+
+    def do_activate(self):
+        # A second launch leaves the existing indicator and transfers in place.
+        if self.device_picker:
+            self.device_picker.present()
+
+    def _item(self, label, callback=None, menu=None):
+        item = Gtk.MenuItem.new_with_label(label)
+        if callback:
+            item.connect("activate", lambda _: callback())
+        (menu if menu is not None else self.menu).append(item)
+        return item
+
+    def notify(self, identifier, title, body="", actions=(), urgent=False):
+        notice = Gio.Notification.new(title)
+        notice.set_icon(Gio.ThemedIcon.new(ICON))
+        if body:
+            notice.set_body(body)
+        if urgent:
+            notice.set_priority(Gio.NotificationPriority.HIGH)
+        for label, action, target in actions:
+            if target is None:
+                notice.add_button(label, action)
+            else:
+                notice.add_button_with_target(label, action, target)
+        self.send_notification(identifier, notice)
+
+    def error(self, title, detail):
+        self.notify("error", title, display_text(detail or "Try again from the Owly menu.", 300))
+
+    def worker(self, args, event, done, input_pipe=False):
+        return Worker([self.binary, *args], event, done, input_pipe)
+
+    def refresh(self):
+        status = "AirDrop is off"
+        icon = ICON
+        if self.pending:
+            status, icon = "Incoming AirDrop request", "folder-download-symbolic"
+        elif self.sender:
+            status, icon = self.send_status, "document-send-symbolic"
+        elif self.device_picker:
+            status = "Choose an AirDrop device"
+        elif self.incoming:
+            status, icon = "Receiving…", "folder-download-symbolic"
+        elif self.receiving_enabled:
+            status = "Visible to nearby devices" if self.receive_timer else "Starting AirDrop…"
+        elif self.receiver:
+            status = "Stopping receiving…"
+        if self.status_item.get_label() != status:
+            self.status_item.set_label(status)
+            self.indicator.set_icon_full(icon, status)
+        self.receive_item.set_label("Stop Receiving" if self.receiving_enabled
+                                    else "Receive for 10 Minutes")
+        self.receive_item.set_sensitive(not self.closing and
+                                        (self.receiving_enabled or not self.receiver))
+        self.send_item.set_sensitive(not (self.file_picker or self.device_picker or
+                                          self.sender or self.closing))
+        self.requests_item.set_visible(bool(self.pending))
+        self.cancel_item.set_visible(bool(self.sender))
+
+    def sync_radio(self):
+        needed = self.receiving_enabled or self.receiver or self.device_picker or self.sender
+        if not needed:
+            if self.radio and not self.closing_radio:
+                self.closing_radio = True
+                self.radio.close_input()
+            elif self.closing and not self.radio:
+                self.release()
+        elif not self.radio and (self.receiving_enabled or self.device_picker or self.sender):
+            try:
+                self.radio = self.worker(["radio", "up", "--json"], self.radio_event,
+                                         self.radio_done, input_pipe=True)
+            except GLib.Error as error:
+                self.radio_failed(error.message)
+        elif self.interface and not self.closing_radio:
+            if self.receiving_enabled and not self.receiver:
+                self.start_receiver()
+            if self.device_picker and self.scan_pending:
+                self.start_scan()
+        self.refresh()
+
+    def radio_event(self, worker, event):
+        if worker == self.radio and event.get("event") == "ready":
+            self.interface = event["interface"]
+            self.sync_radio()
+
+    def radio_done(self, worker, status, message):
+        self.radio = self.interface = None
+        expected = self.closing_radio
+        self.closing_radio = False
+        if not expected:
+            self.radio_failed(message or "The radio stopped. Check the Wi-Fi connection and try again.")
+        self.sync_radio()
+
+    def radio_failed(self, message):
+        self.stop_receiving(sync=False)
+        self.dismiss_device_picker()
+        self.cancel_send()
+        if not self.closing:
+            self.error("AirDrop radio unavailable", message)
+
+    def toggle_receive(self):
+        if self.receiving_enabled:
+            self.stop_receiving()
+        else:
+            self.receiving_enabled = True
+            self.sync_radio()
+
+    def start_receiver(self):
+        try:
+            self.downloads.mkdir(parents=True, exist_ok=True)
+            self.request_prefix = uuid4().hex
+            self.receiver = self.worker(
+                ["receive", "--json", "--iface", self.interface, "--dir", str(self.downloads)],
+                self.receive_event, self.receive_done, input_pipe=True)
+        except (GLib.Error, OSError) as error:
+            self.receiving_enabled = False
+            self.error("Couldn’t start receiving", str(error))
+            self.sync_radio()
+
+    def receive_timeout(self):
+        self.receive_timer = 0
+        self.stop_receiving()
+        return GLib.SOURCE_REMOVE
+
+    def stop_receiving(self, sync=True):
+        self.receiving_enabled = False
+        if self.receive_timer:
+            GLib.source_remove(self.receive_timer)
+            self.receive_timer = 0
+        for request_id in list(self.pending):
+            self.clear_request(request_id)
+        if self.receiver:
+            self.receiver.close_input()
+        if sync:
+            self.sync_radio()
+
+    def receive_event(self, worker, event):
+        kind = event.get("event")
+        request_id = event.get("id")
+        if kind == "ready" and self.receiving_enabled:
+            self.receive_timer = GLib.timeout_add_seconds(RECEIVE_SECONDS, self.receive_timeout)
+        elif kind == "request" and self.receiving_enabled:
+            self.show_request(event)
+        elif kind == "receiving":
+            self.incoming.add(request_id)
+        elif kind in {"withdrawn", "received", "links", "failed"}:
+            self.clear_request(request_id)
+            self.incoming.discard(request_id)
+            if kind == "received":
+                paths = event["paths"]
+                title = "File received" if len(paths) == 1 else f"{len(paths)} files received"
+                body = display_text(", ".join(Path(path).name for path in paths[:3]))
+                self.notify(f"received-{request_id}", title, body,
+                            (("Open Downloads", "app.downloads", None),))
+            elif kind == "links":
+                self.notify(f"links-{request_id}", "AirDrop links received",
+                            display_text(", ".join(event["urls"][:2])))
+            elif kind == "failed":
+                self.error("AirDrop receive failed", event.get("reason", ""))
+        self.refresh()
+
+    def show_request(self, event):
+        request_id = event["id"]
+        sender = display_text(event["sender"], 60) or "Nearby device"
+        count = event["count"]
+        if event["kind"] == "links":
+            offer = "1 link" if count == 1 else f"{count} links"
+        elif count == 1:
+            offer = display_text(event["name"] or "1 file")
+        else:
+            offer = f"{count} files"
+        menu = self.requests_item.get_submenu()
+        item = self._item(f"{sender} · {offer}", menu=menu)
+        actions = Gtk.Menu()
+        self._item("Accept", lambda: self.answer(request_id, True), actions)
+        self._item("Decline", lambda: self.answer(request_id, False), actions)
+        item.set_submenu(actions)
+        item.show_all()
+        self.pending[request_id] = item
+        target = GLib.Variant("(st)", (self.request_prefix, request_id))
+        self.notify(self.request_notification(request_id), "Incoming AirDrop", f"{sender} wants to send {offer}.",
+                    (("Accept", "app.accept", target), ("Decline", "app.decline", target)),
+                    urgent=True)
+
+    def request_notification(self, request_id):
+        return f"request-{self.request_prefix}-{request_id}"
+
+    def notification_answer(self, value, accept):
+        prefix, request_id = value.unpack()
+        if prefix == self.request_prefix:
+            self.answer(request_id, accept)
+
+    def answer(self, request_id, accept):
+        if request_id not in self.pending or not self.receiver:
+            return
+        try:
+            self.receiver.decide(request_id, accept)
+        except GLib.Error as error:
+            self.error("Couldn’t answer this AirDrop", error.message)
+        self.clear_request(request_id)
+        self.refresh()
+
+    def clear_request(self, request_id):
+        item = self.pending.pop(request_id, None)
+        if item:
+            item.destroy()
+            self.withdraw_notification(self.request_notification(request_id))
+
+    def receive_done(self, worker, status, message):
+        self.receiver = None
+        self.incoming.clear()
+        self.stop_receiving(sync=False)
+        if status and not self.closing:
+            self.error("AirDrop receiving stopped", message)
+        self.sync_radio()
+
+    def choose_files(self):
+        self.file_picker = Gtk.FileChooserNative.new(
+            "Send Files via AirDrop", None, Gtk.FileChooserAction.OPEN, "_Choose", "_Cancel")
+        self.file_picker.set_select_multiple(True)
+        self.file_picker.connect("response", self.files_chosen)
+        self.file_picker.show()
+        self.refresh()
+
+    def files_chosen(self, dialog, response):
+        files = dialog.get_filenames() if response == Gtk.ResponseType.ACCEPT else []
+        self.file_picker = None
+        dialog.destroy()
+        if files and not self.closing:
+            self.files = files
+            self.choose_device()
+        self.refresh()
+
+    def choose_device(self):
+        dialog = Gtk.Dialog(title="Send via AirDrop", application=self)
+        dialog.set_default_size(420, -1)
+        dialog.add_button("_Cancel", Gtk.ResponseType.CANCEL)
+        self.rescan = dialog.add_button("Scan _Again", Gtk.ResponseType.APPLY)
+        self.confirm = dialog.add_button("_Send", Gtk.ResponseType.OK)
+        self.confirm.get_style_context().add_class("suggested-action")
+        self.confirm.set_sensitive(False)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        body = dialog.get_content_area()
+        body.set_spacing(12)
+        body.set_border_width(18)
+        count = len(self.files)
+        details = self.files[0] if count == 1 else f"{count} files selected"
+        heading = Gtk.Label(label=display_text(Path(details).name), xalign=0)
+        heading.get_style_context().add_class("title-3")
+        heading.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        body.add(heading)
+        self.scan_info = Gtk.Label(xalign=0, wrap=True, max_width_chars=45)
+        self.scan_info.get_style_context().add_class("dim-label")
+        body.add(self.scan_info)
+        self.device_list = Gtk.ListBox()
+        self.device_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.device_list.connect("row-selected", lambda _, row: self.confirm.set_sensitive(row is not None))
+        self.device_list.connect("row-activated", lambda _, row: dialog.response(Gtk.ResponseType.OK))
+        scroll = Gtk.ScrolledWindow(min_content_height=128, max_content_height=240)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
+        scroll.add(self.device_list)
+        body.add(scroll)
+        dialog.connect("response", self.device_response)
+        self.device_picker = dialog
+        dialog.show_all()
+        dialog.present()
+        self.scan()
+
+    def scan(self):
+        self.devices.clear()
+        for row in self.device_list.get_children():
+            row.destroy()
+        self.scan_info.set_text("Looking for nearby devices…")
+        self.rescan.set_sensitive(False)
+        self.scan_pending = True
+        self.sync_radio()
+
+    def start_scan(self):
+        self.scan_pending = False
+        try:
+            self.scanner = self.worker(["browse", "--json", "--iface", self.interface],
+                                       self.device_found, self.scan_done)
+        except GLib.Error as error:
+            self.scan_done(None, 1, error.message)
+
+    def device_found(self, worker, event):
+        if worker != self.scanner or event.get("event") != "device":
+            return
+        address = event["address"]
+        if address in self.devices:
+            return
+        name = display_text(event["name"], 75) or "Nearby AirDrop device"
+        row = Gtk.ListBoxRow()
+        row.address = address
+        row.name = name
+        row.label = Gtk.Label(xalign=0, margin=12, ellipsize=Pango.EllipsizeMode.END)
+        row.add(row.label)
+        self.devices[address] = row
+        matches = [peer for peer in self.devices.values() if peer.name == name]
+        for index, peer in enumerate(matches, start=1):
+            peer.label.set_text(name if len(matches) == 1 else f"{name} ({index})")
+        self.device_list.add(row)
+        row.show_all()
+        self.scan_info.set_text("Select a device to send your files.")
+
+    def scan_done(self, worker, status, message):
+        if worker != self.scanner or not self.device_picker:
+            return
+        self.scanner = None
+        self.rescan.set_sensitive(True)
+        if status:
+            self.scan_info.set_text(display_text(message or "Scanning failed. Try scanning again.", 200))
+        elif not self.devices:
+            self.scan_info.set_text("No devices found. Unlock the Apple device, turn on AirDrop, and scan again.")
+
+    def device_response(self, dialog, response):
+        if response == Gtk.ResponseType.APPLY:
+            self.scan()
+            return
+        row = self.device_list.get_selected_row()
+        if response == Gtk.ResponseType.OK and row:
+            self.start_send(row.address, row.name)
+        self.dismiss_device_picker()
+        self.sync_radio()
+
+    def dismiss_device_picker(self):
+        if self.scanner:
+            self.scanner.cancel()
+            self.scanner = None
+        if self.device_picker:
+            self.device_picker.destroy()
+            self.device_picker = None
+        self.scan_pending = False
+        self.files = []
+
+    def start_send(self, address, name):
+        self.send_status = f"Preparing to send to {name}…"
+        self.send_result = None
+        try:
+            self.sender = self.worker(
+                ["send", "--json", "--iface", self.interface, "--to", address, "--", *self.files],
+                self.send_event, self.send_done)
+        except GLib.Error as error:
+            self.error("Couldn’t send files", error.message)
+
+    def send_event(self, worker, event):
+        if worker != self.sender:
+            return
+        kind = event.get("event")
+        if kind == "accepted":
+            self.send_status = "Sending…"
+        elif kind == "progress" and event["total"]:
+            self.send_status = f"Sending… {min(100, event['sent'] * 100 // event['total'])}%"
+        elif kind in {"delivered", "declined", "failed"}:
+            self.send_result = event
+        self.refresh()
+
+    def send_done(self, worker, status, message):
+        if worker != self.sender:
+            return
+        self.sender = None
+        result = self.send_result or {}
+        match result.get("event"):
+            case "delivered":
+                self.notify("send", "Files sent")
+            case "declined":
+                self.notify("send", "AirDrop declined", "The other device declined the transfer.")
+            case _:
+                self.error("AirDrop send failed", result.get("reason") or message)
+        self.sync_radio()
+
+    def cancel_send(self):
+        if self.sender:
+            self.sender.cancel()
+            self.sender = None
+            self.refresh()
+            if not self.closing:
+                self.sync_radio()
+
+    def open_downloads(self):
+        try:
+            self.downloads.mkdir(parents=True, exist_ok=True)
+            Gtk.show_uri_on_window(None, self.downloads.as_uri(), Gtk.get_current_event_time())
+        except (GLib.Error, OSError) as error:
+            self.error("Couldn’t open Downloads", str(error))
+
+    def close(self):
+        self.closing = True
+        if self.file_picker:
+            self.file_picker.destroy()
+            self.file_picker = None
+        self.dismiss_device_picker()
+        self.cancel_send()
+        self.stop_receiving()
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.PASSIVE)
+
+
+if __name__ == "__main__":
+    sys.exit(Tray().run(sys.argv))

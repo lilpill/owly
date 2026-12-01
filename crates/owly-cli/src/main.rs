@@ -71,6 +71,9 @@ enum Radio {
         /// Give it back after this many seconds.
         #[arg(long = "for", value_name = "SECONDS", default_value_t = 0)]
         duration: u32,
+        /// Emit a JSON ready event and also release the radio on stdin EOF.
+        #[arg(long)]
+        json: bool,
     },
     /// The AWDL peers of the session that's up.
     Peers,
@@ -91,7 +94,7 @@ fn main() -> ExitCode {
             Command::Doctor { json } | Command::Radio(Radio::Probe { json }) => {
                 doctor::run(bus, json).await
             }
-            Command::Radio(Radio::Up { duration }) => radio::up(bus, duration).await,
+            Command::Radio(Radio::Up { duration, json }) => radio::up(bus, duration, json).await,
             Command::Radio(Radio::Peers) => radio::peers(bus).await,
             Command::Receive(args) => airdrop::receive(bus, args).await,
             Command::Send(args) => airdrop::send(bus, args).await,
@@ -107,4 +110,19 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Read from a GUI's pipe without tying the runtime's shutdown to stdin.
+fn input_lines() -> tokio::sync::mpsc::Receiver<std::io::Result<String>> {
+    use std::io::BufRead;
+
+    let (send, receive) = tokio::sync::mpsc::channel(8);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if send.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    receive
 }

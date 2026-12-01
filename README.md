@@ -100,6 +100,9 @@ owly send --to "Jane's iPhone" photo.jpg
 
 Make sure you set your phone's Airdrop setting to "Everyone for 10 minutes".
 
+On GNOME, the optional [Owly top bar app](contrib/gnome/) adds a file picker,
+nearby device selection, and notifications for incoming AirDrop requests.
+
 ## Supported hardware
 
 **Status:** ✅ both directions work, ⚠️ unreliable (see [known issues](#known-issues)), ❌ fails, ❓ untested

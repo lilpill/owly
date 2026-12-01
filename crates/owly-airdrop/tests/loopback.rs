@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use flate2::Compression;
 use harness::*;
 use owly_airdrop::driver::mdns::Mdns;
-use owly_airdrop::driver::receiver::ReceiverEvent;
+use owly_airdrop::driver::receiver::{Options, Receiver, ReceiverEvent};
 use owly_airdrop::driver::sender::{Payload, Sender};
 use owly_airdrop::driver::tls::{self, Identity};
 use owly_airdrop::proto::archive::compress::{Compressor, Encoder};
@@ -223,6 +223,63 @@ veth_test! {
         r.decline_next().await;
         assert_eq!(send.await.unwrap().unwrap(), Outcome::Declined);
         assert_untouched(&r);
+    }
+}
+
+veth_test! {
+    async fn accepted_sender_disconnect_is_reported(veth: Veth) {
+        let mut r = receiver(&veth, config()).await;
+        let mut c = connect(&veth).await;
+        c.send(&ask_for("photo.jpg", ID)).await;
+        let request = r.next_request().await;
+        let id = request.id;
+        request.accept();
+        assert_eq!(c.response().await.unwrap().status, 200);
+        drop(c);
+
+        let event = tokio::time::timeout(Duration::from_secs(2), r.events.recv()).await.unwrap();
+        assert!(matches!(event, Some(ReceiverEvent::Failed { id: failed, .. }) if failed == id));
+        assert_untouched(&r);
+    }
+}
+
+veth_test! {
+    async fn stopping_receiver_only_drains_accepted_upload(veth: Veth) {
+        let destination = tempfile::tempdir().unwrap();
+        let identity = Identity::generate().unwrap();
+        let options = Options::new(config(), destination.path().into());
+        let (receiver, mut events) = Receiver::bind(veth.b.socket(PORT), &identity, options).await.unwrap();
+        let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+        let mut task = tokio::spawn(receiver.run_until(async { shutdown.await.unwrap() }));
+
+        let mut client = connect(&veth).await;
+        client.send(&ask_for("x", ID)).await;
+        let Some(ReceiverEvent::Request(request)) = events.recv().await else {
+            panic!("expected an incoming request");
+        };
+        assert!(request.try_accept());
+        assert_eq!(client.response().await.unwrap().status, 200);
+        let mut idle = connect(&veth).await;
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tokio::net::TcpStream::connect(veth.to_b(PORT)).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("receiver still listening after stop");
+        assert!(idle.request(&post("/Discover", &[], &empty_dict())).await.is_none());
+
+        let body = archive(&[(entry("./x", 0o100644, 1), b"x")]);
+        let mut upload = owly_airdrop::proto::http::post_head(
+            "/Upload",
+            &[("TransferID", ID), ("Content-Type", "application/x-cpio"), ("Transfer-Encoding", "chunked")],
+        );
+        upload.extend(owly_airdrop::proto::http::chunk(&body));
+        assert_eq!(client.request(&upload).await.unwrap().status, 200);
+        assert!(matches!(events.recv().await, Some(ReceiverEvent::Received { .. })));
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut task).await.is_err());
+        client.send(b"0\r\n\r\n").await;
+        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
     }
 }
 

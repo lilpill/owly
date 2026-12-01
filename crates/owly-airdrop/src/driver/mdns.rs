@@ -24,7 +24,16 @@ pub struct Mdns {
 
 /// A registered service, withdrawn when dropped.
 pub struct Registration {
-    _stop: oneshot::Sender<()>,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Registration {
+    /// Withdraw the service and wait for its mDNS goodbye.
+    pub async fn unregister(self) {
+        drop(self.stop);
+        let _ = self.task.await;
+    }
 }
 
 /// A running browse, which stops when dropped.
@@ -55,8 +64,8 @@ impl Mdns {
         let socket = self.socket()?;
         let (stop, stopped) = oneshot::channel::<()>();
         let this = self.clone();
-        tokio::spawn(async move { this.respond(socket, service, stopped).await });
-        Ok(Registration { _stop: stop })
+        let task = tokio::spawn(async move { this.respond(socket, service, stopped).await });
+        Ok(Registration { stop, task })
     }
 
     /// Browses `_airdrop._tcp` until the browse is dropped (MDNS-6).

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::AbortHandle;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 
@@ -64,7 +64,12 @@ pub struct Request {
 
 impl Request {
     pub fn accept(self) {
-        let _ = self.reply.send(Answer::Accept);
+        self.try_accept();
+    }
+
+    /// False if the sender already disconnected or the request timed out.
+    pub fn try_accept(self) -> bool {
+        self.reply.send(Answer::Accept).is_ok()
     }
 
     pub fn decline(self) {
@@ -216,10 +221,22 @@ impl Receiver {
     /// Serves until the event receiver is dropped. A failed connection never
     /// stops the server (SEC-8).
     pub async fn run(self) {
+        self.run_until(std::future::pending()).await;
+    }
+
+    /// Once `stop` resolves, stop listening and finish accepted transfers.
+    /// The caller should keep reading events and drop any outstanding prompts.
+    pub async fn run_until(self, stop: impl Future<Output = ()>) {
+        let mut stop = std::pin::pin!(stop);
+        let (stopping, state) = watch::channel(false);
+        let mut tasks = JoinSet::new();
         loop {
             let accepted = tokio::select! {
-                accepted = self.listener.accept() => accepted,
+                biased;
+                () = &mut stop => break,
                 () = self.events.closed() => return,
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+                accepted = self.listener.accept() => accepted,
             };
             let Ok((stream, peer)) = accepted else {
                 // Out of descriptors, say: back off rather than spin.
@@ -243,18 +260,21 @@ impl Receiver {
                 config: self.config.clone(),
                 events: self.events.clone(),
                 ids: self.ids.clone(),
+                state: state.clone(),
                 peer,
             };
-            let handle = tokio::spawn(async move {
+            let abort = tasks.spawn(async move {
                 if let Err(e) = task.run(stream, &held).await {
                     tracing::debug!(%peer, "connection ended: {e}");
                 }
             });
-            let abort = handle.abort_handle();
             if let Some(slot) = self.slots.lock().unwrap().held.get_mut(&key) {
                 slot.abort = Some(abort);
             }
         }
+        drop(self.listener);
+        stopping.send_replace(true);
+        while tasks.join_next().await.is_some() {}
     }
 }
 
@@ -277,15 +297,39 @@ struct Task {
     config: Arc<Config>,
     events: mpsc::Sender<ReceiverEvent>,
     ids: Arc<AtomicU64>,
+    state: watch::Receiver<bool>,
     peer: SocketAddrV6,
 }
 
 impl Task {
     async fn run(self, stream: TcpStream, held: &Held) -> io::Result<()> {
+        let mut accepted = None;
+        let result = self.serve(stream, held, &mut accepted).await;
+        if let Some(id) = accepted {
+            let reason = match &result {
+                Err(error) => error.to_string(),
+                Ok(()) => "connection ended before the transfer finished".into(),
+            };
+            let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
+        }
+        result
+    }
+
+    async fn serve(
+        &self,
+        stream: TcpStream,
+        held: &Held,
+        accepted: &mut Option<u64>,
+    ) -> io::Result<()> {
         stream.set_nodelay(true)?;
-        let mut tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream))
-            .await
-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        let mut state = self.state.clone();
+        let mut tls = tokio::select! {
+            biased;
+            () = async { let _ = state.wait_for(|&stopping| stopping).await; } => return Ok(()),
+            tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)) => {
+                tls.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
+            }
+        };
         let mut conn = Connection::new(self.config.clone());
         let mut buf = vec![0; 64 << 10];
         let mut timer: Option<Instant> = None;
@@ -351,9 +395,10 @@ impl Task {
                     Event::AskWithdrawn => {
                         answer = None;
                         held.update(|s| s.busy = false);
-                        let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                        let _ = self.events.send(ReceiverEvent::Withdrawn { id }).await;
                     }
                     Event::Urls(urls) => {
+                        *accepted = None;
                         let _ = self.events.send(ReceiverEvent::Urls { id, urls }).await;
                     }
                     Event::UploadStarted => match Staging::new(&self.options.destination).await {
@@ -361,25 +406,32 @@ impl Task {
                             staging = Some(s);
                             window = (0, Instant::now() + RATE_WINDOW);
                         }
-                        Err(e) => return self.fail(&mut tls, id, e).await,
+                        Err(e) => {
+                            *accepted = None;
+                            return self.fail(&mut tls, id, e).await;
+                        }
                     },
                     Event::CreateDir(path) => {
                         if let Err(e) = staging.as_mut().unwrap().create_dir(&path).await {
+                            *accepted = None;
                             return self.fail(&mut tls, id, e).await;
                         }
                     }
                     Event::CreateFile(path) => {
                         if let Err(e) = staging.as_mut().unwrap().create_file(&path).await {
+                            *accepted = None;
                             return self.fail(&mut tls, id, e).await;
                         }
                     }
                     Event::Data(data) => {
                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+                            *accepted = None;
                             return self.fail(&mut tls, id, e).await;
                         }
                     }
                     Event::EndFile => {
                         if let Err(e) = staging.as_mut().unwrap().end_file().await {
+                            *accepted = None;
                             return self.fail(&mut tls, id, e).await;
                         }
                     }
@@ -394,12 +446,14 @@ impl Task {
                                 reason: e.to_string(),
                             },
                         };
+                        *accepted = None;
                         let _ = self.events.send(event).await;
                     }
                     Event::UploadFailed(reason) => {
                         // Dropping staging removes it and everything in it.
                         staging = None;
                         held.update(|s| s.busy = false);
+                        *accepted = None;
                         let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
                     }
                     Event::Close => {
@@ -410,6 +464,33 @@ impl Task {
             }
             let prompting = answer.is_some();
             tokio::select! {
+                biased;
+                () = async { let _ = state.wait_for(|&stopping| stopping).await; },
+                    if !prompting && accepted.is_none() && timer.is_none() => {
+                    return Ok(());
+                }
+                reply = async { answer.as_mut().unwrap().await }, if prompting => {
+                    answer = None;
+                    // A dropped request is a decline.
+                    let reply = reply.unwrap_or(Answer::Decline);
+                    if reply == Answer::Decline {
+                        held.update(|s| s.busy = false);
+                    } else {
+                        *accepted = Some(id);
+                    }
+                    conn.answer(reply);
+                    // The prompt's time doesn't count: the sender gets the
+                    // whole idle time for its `/Upload`.
+                    idle = Instant::now() + idle_timeout;
+                }
+                () = sleep_until(timer.unwrap_or(idle)), if timer.is_some() => {
+                    timer = None;
+                    if answer.take().is_some() {
+                        held.update(|s| s.busy = false);
+                        let _ = self.events.send(ReceiverEvent::Withdrawn { id }).await;
+                    }
+                    conn.timeout();
+                }
                 read = tls.read(&mut buf), if !eof => {
                     match read {
                         Ok(0) => {
@@ -428,6 +509,7 @@ impl Task {
                                 if now >= window.1 {
                                     if window.0 < MIN_UPLOAD_BYTES {
                                         let e = io::Error::new(io::ErrorKind::TimedOut, "upload too slow");
+                                        *accepted = None;
                                         return self.fail(&mut tls, id, e).await;
                                     }
                                     window = (0, now + RATE_WINDOW);
@@ -439,37 +521,14 @@ impl Task {
                         // it any prompt or upload.
                         Err(e) => {
                             if prompting {
-                                let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
-                            }
-                            if staging.is_some() {
-                                let _ = self.events.send(ReceiverEvent::Failed { id, reason: e.to_string() }).await;
+                                let _ = self.events.send(ReceiverEvent::Withdrawn { id }).await;
                             }
                             return Err(e);
                         }
                     }
                 }
-                () = sleep_until(timer.unwrap_or(idle)), if timer.is_some() => {
-                    timer = None;
-                    if answer.take().is_some() {
-                        held.update(|s| s.busy = false);
-                        let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
-                    }
-                    conn.timeout();
-                }
                 () = sleep_until(idle), if !prompting && timer.is_none() => {
                     return Err(io::ErrorKind::TimedOut.into());
-                }
-                reply = async { answer.as_mut().unwrap().await }, if prompting => {
-                    answer = None;
-                    // A dropped request is a decline.
-                    let reply = reply.unwrap_or(Answer::Decline);
-                    if reply == Answer::Decline {
-                        held.update(|s| s.busy = false);
-                    }
-                    conn.answer(reply);
-                    // The prompt's time doesn't count: the sender gets the
-                    // whole idle time for its `/Upload`.
-                    idle = Instant::now() + idle_timeout;
                 }
             }
         }

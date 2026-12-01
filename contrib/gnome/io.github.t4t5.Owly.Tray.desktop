@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Owly AirDrop
+Comment=Send and receive AirDrop files from the top bar
+Exec=owly-tray
+Icon=mail-send-receive-symbolic
+Terminal=false
+Categories=Network;FileTransfer;

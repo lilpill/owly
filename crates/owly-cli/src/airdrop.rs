@@ -8,15 +8,15 @@
 //! tries the radio's AWDL peers beside mDNS (DISC-5), both as owlyd's D-Bus
 //! API says.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{Ipv6Addr, SocketAddrV6};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use owly_airdrop::driver::mdns::Mdns;
-use owly_airdrop::driver::receiver::{Options, Receiver, ReceiverEvent};
+use owly_airdrop::driver::mdns::{Mdns, Registration as MdnsRegistration};
+use owly_airdrop::driver::receiver::{Options, Receiver, ReceiverEvent, Request};
 use owly_airdrop::driver::sender::{Event, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
 use owly_airdrop::proto::ble::Advert;
@@ -27,7 +27,10 @@ use owly_airdrop::proto::sender::{self, Outcome};
 use owly_awdl::MacAddr;
 use owly_radio::radio::Announce;
 use owlyd::api::{self, LinkInfo, RadioProxy};
+use serde::Deserialize;
+use serde_json::json;
 use tokio::io::AsyncBufReadExt;
+use tokio::sync::oneshot;
 
 use crate::bluez::{BluezAdvertiser, Registration};
 
@@ -64,6 +67,9 @@ pub struct ReceiveArgs {
     /// Accept every request without asking (ASK-3).
     #[arg(long)]
     accept: bool,
+    /// Emit JSON events and read a JSON decision for each incoming request.
+    #[arg(long, conflicts_with = "accept")]
+    json: bool,
     /// Don't announce over mDNS, for when another responder does.
     #[arg(long)]
     no_mdns: bool,
@@ -83,6 +89,9 @@ pub struct BrowseArgs {
     /// Don't send the BLE advert that wakes Apple receivers (BLE-1).
     #[arg(long)]
     no_ble: bool,
+    /// Emit one JSON event for each receiver found.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -107,6 +116,9 @@ pub struct SendArgs {
     /// Don't send the BLE advert that wakes Apple receivers (BLE-1).
     #[arg(long)]
     no_ble: bool,
+    /// Emit JSON events for acceptance, progress and the outcome.
+    #[arg(long)]
+    json: bool,
     files: Vec<PathBuf>,
 }
 
@@ -154,7 +166,14 @@ pub async fn browse(bus: Option<&str>, args: BrowseArgs) -> Result<ExitCode, Str
         let seen = std::cell::RefCell::new(std::collections::HashSet::new());
         let show = |r: &Listed| {
             if seen.borrow_mut().insert(r.addr) {
-                println!("{:<14} {:?} ({})", r.instance, r.name, r.addr);
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({"event": "device", "name": r.name, "address": r.addr.to_string()})
+                    );
+                } else {
+                    println!("{:<14} {:?} ({})", r.instance, r.name, r.addr);
+                }
             }
         };
         let by_peers = async {
@@ -198,6 +217,7 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
         url,
         seconds,
         no_ble,
+        json,
         files,
     } = args;
     let (iface, name) = on.resolve()?;
@@ -251,31 +271,35 @@ async fn send_inner(bus: Option<&str>, args: SendArgs) -> io::Result<ExitCode> {
     let (events, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let printer = tokio::spawn(async move {
         while let Some(event) = updates.recv().await {
-            match event {
-                Event::Accepted => eprintln!("accepted"),
-                Event::Progress(p) => eprint!("\r{} / {} bytes", p.sent, p.total),
+            match (json, event) {
+                (true, Event::Accepted) => println!("{}", json!({"event": "accepted"})),
+                (true, Event::Progress(p)) => println!(
+                    "{}",
+                    json!({"event": "progress", "sent": p.sent, "total": p.total})
+                ),
+                (false, Event::Accepted) => eprintln!("accepted"),
+                (false, Event::Progress(p)) => eprint!("\r{} / {} bytes", p.sent, p.total),
             }
         }
         eprintln!();
     });
     let outcome = sender
         .send(target.addr, &payload, target.flags, Some(events))
-        .await?;
+        .await;
     let _ = printer.await;
-    Ok(match outcome {
-        Outcome::Delivered => {
-            println!("delivered");
-            ExitCode::SUCCESS
-        }
-        Outcome::Declined => {
-            println!("declined");
-            ExitCode::from(1)
-        }
-        Outcome::Failed(reason) => {
-            println!("failed: {reason}");
-            ExitCode::from(2)
-        }
-    })
+    let (event, reason, code) = match outcome? {
+        Outcome::Delivered => ("delivered", None, ExitCode::SUCCESS),
+        Outcome::Declined => ("declined", None, ExitCode::from(1)),
+        Outcome::Failed(reason) => ("failed", Some(reason), ExitCode::from(2)),
+    };
+    if json {
+        println!("{}", json!({"event": event, "reason": reason}));
+    } else if let Some(reason) = reason {
+        println!("failed: {reason}");
+    } else {
+        println!("{event}");
+    }
+    Ok(code)
 }
 
 struct Interface {
@@ -453,7 +477,7 @@ async fn find_receiver(
         let mut chosen = None;
         let mut others = BTreeSet::new();
         browse_receivers(iface, sender, limit, |r| {
-            let wanted = to.is_none_or(|t| same_name(t, &r.name) || t == r.instance);
+            let wanted = r.matches(to);
             if wanted {
                 chosen = Some(r.clone());
             } else {
@@ -507,7 +531,7 @@ async fn knock_peers(
     let mut found = None;
     let mut others = BTreeSet::new();
     discover_peers(iface, sender, lease, deadline, |r| {
-        if to.is_none_or(|t| same_name(t, &r.name) || t == r.instance) {
+        if r.matches(to) {
             found = Some(r);
             return true;
         }
@@ -599,6 +623,17 @@ struct Listed {
     flags: u32,
 }
 
+impl Listed {
+    fn matches(&self, to: Option<&str>) -> bool {
+        to.is_none_or(|target| {
+            if let Ok(address) = target.parse::<SocketAddrV6>() {
+                return self.addr == address;
+            }
+            same_name(target, &self.name) || target == self.instance
+        })
+    }
+}
+
 /// BROWSING and DISCOVERING (§8.1): each resolved instance gets a
 /// `/Discover`, and is listed only if it answers with a name (DISC-1).
 /// Stops early when `on_listed` returns true.
@@ -647,6 +682,7 @@ async fn run_receiver(
         dir,
         port,
         accept,
+        json,
         no_mdns,
         flags,
         ..
@@ -660,11 +696,10 @@ async fn run_receiver(
     let mut config = Config::new(name.clone());
     config.model_name = "Linux".into();
     let addr = SocketAddrV6::new(iface.addr, port, 0, iface.index);
-    let (receiver, mut events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
-    tokio::spawn(receiver.run());
+    let (receiver, events) = Receiver::bind(addr, &identity, Options::new(config, dir)).await?;
 
     let service_id = random_service_id()?;
-    let _registration = if no_mdns {
+    let registration = if no_mdns {
         None
     } else {
         let service = Service {
@@ -686,6 +721,17 @@ async fn run_receiver(
         iface.addr
     );
 
+    if json {
+        let (stop, shutdown) = oneshot::channel::<()>();
+        tokio::spawn(receiver.run_until(async {
+            let _ = shutdown.await;
+        }));
+        return receive_events(events, registration, stop).await;
+    }
+
+    tokio::spawn(receiver.run());
+    let _registration = registration;
+    let mut events = events;
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     loop {
         let event = tokio::select! {
@@ -748,6 +794,87 @@ async fn run_receiver(
             ReceiverEvent::Failed { reason, .. } => eprintln!("transfer failed: {reason}"),
         }
     }
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    id: u64,
+    accept: bool,
+}
+
+/// One JSON event per line. Close stdin to withdraw the advertisement and
+/// decline pending requests. Accepted transfers can still finish.
+async fn receive_events(
+    mut events: tokio::sync::mpsc::Receiver<ReceiverEvent>,
+    mut announcement: Option<MdnsRegistration>,
+    stop: oneshot::Sender<()>,
+) -> io::Result<ExitCode> {
+    let mut input = crate::input_lines();
+    let mut pending = HashMap::<u64, Request>::new();
+    let mut stop = Some(stop);
+    println!("{}", json!({"event": "ready"}));
+    loop {
+        let event = tokio::select! {
+            line = input.recv(), if stop.is_some() => {
+                if let Some(line) = line.transpose()? {
+                    if let Ok(decision) = serde_json::from_str::<Decision>(&line)
+                        && let Some(request) = pending.remove(&decision.id)
+                    {
+                        if decision.accept {
+                            if request.try_accept() {
+                                println!("{}", json!({"event": "receiving", "id": decision.id}));
+                            }
+                        } else {
+                            request.decline();
+                        }
+                    }
+                } else {
+                    pending.clear();
+                    stop.take();
+                    if let Some(registration) = announcement.take() {
+                        registration.unregister().await;
+                    }
+                }
+                continue;
+            },
+            event = events.recv() => event,
+        };
+        let event = match event {
+            Some(ReceiverEvent::Request(request)) if stop.is_some() => {
+                let id = request.id;
+                let (kind, count, first) = match &request.ask.offer {
+                    Offer::Files(files) => {
+                        ("files", files.len(), files.first().map(|f| f.name.as_str()))
+                    }
+                    Offer::Urls(urls) => ("links", urls.len(), None),
+                };
+                let event = json!({
+                    "event": "request", "id": id, "sender": request.ask.sender_computer_name,
+                    "kind": kind, "count": count, "name": first,
+                });
+                pending.insert(id, request);
+                event
+            }
+            Some(ReceiverEvent::Withdrawn { id }) => {
+                pending.remove(&id);
+                json!({"event": "withdrawn", "id": id})
+            }
+            Some(ReceiverEvent::Urls { id, urls }) => {
+                json!({"event": "links", "id": id, "urls": urls})
+            }
+            Some(ReceiverEvent::Received { id, paths }) => {
+                let paths: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
+                json!({"event": "received", "id": id, "paths": paths})
+            }
+            Some(ReceiverEvent::Failed { id, reason }) => {
+                json!({"event": "failed", "id": id, "reason": reason})
+            }
+            Some(_) => continue,
+            None => break,
+        };
+        println!("{event}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
